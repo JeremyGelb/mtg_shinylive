@@ -39,6 +39,8 @@ creer_pdf_cartes <- function(
     optimiser_bordures      = TRUE,
     epaisseur_echantillon   = 0.04,
     nb_departs_optimisation = 10,
+    dpi_max                 = 600,   # plafond de resolution (dpi) ; 0 ou NA = resolution d'origine
+    liberer_sources         = FALSE, # supprimer chaque fichier source apres son traitement (libere la memoire)
     progression             = function(fraction, detail = "") invisible(NULL),
     journal                 = function(texte) message(texte)
 ) {
@@ -89,6 +91,32 @@ creer_pdf_cartes <- function(
 
   doit_retirer_bleed <- function(nom) {
     retirer_bleed && !est_sans_bleed(nom)
+  }
+
+  # Plafonne la resolution effective de l'image (en dpi) APRES lecture et
+  # AVANT toute autre operation. C'est le levier principal sur la memoire :
+  # le cout du decodage, du masque des coins, de as.raster() et la taille du
+  # PDF evoluent tous avec le nombre de pixels. Une carte de 2.5 po a 1200 dpi
+  # fait ~12 Mpx ; a 600 dpi, ~3 Mpx (4 fois moins). On ne sur-echantillonne
+  # jamais : si l'image est deja sous le plafond, elle est laissee telle quelle.
+  reduire_resolution <- function(img, avec_bleed) {
+    if (is.null(dpi_max) || is.na(dpi_max) || dpi_max <= 0) return(img)
+
+    info <- image_info(img)
+    w <- info$width
+    h <- info$height
+
+    # Si l'image contient encore son bleed, elle couvre une surface plus grande.
+    marge_in <- if (avec_bleed) 2 * bleed_in else 0
+    dpi_actuel <- mean(c(w / (largeur_carte_in + marge_in), h / (hauteur_carte_in + marge_in)))
+
+    if (dpi_actuel <= dpi_max) return(img)
+
+    facteur <- dpi_max / dpi_actuel
+    nouvelle_largeur <- max(1, round(w * facteur))
+    nouvelle_hauteur <- max(1, round(h * facteur))
+
+    image_resize(img, paste0(nouvelle_largeur, "x", nouvelle_hauteur, "!"))
   }
 
   retirer_bordure_bleed <- function(img, bleed_in) {
@@ -185,13 +213,21 @@ creer_pdf_cartes <- function(
   calculer_couleur_bordure_fichier <- function(chemin, nom) {
     img <- image_read(chemin)
 
+    # Seule une estimation de couleur est necessaire : on reduit tout de suite
+    # (le ">" ne reduit que si l'image est plus large, jamais l'inverse), puis
+    # on retire le bleed sur cette version legere (les proportions restent
+    # identiques, donc le recadrage est equivalent).
+    img <- image_scale(img, "600x>")
+
     if (doit_retirer_bleed(nom)) {
       img <- retirer_bordure_bleed(img, bleed_in)
     }
 
-    # Reduction prealable : seule une estimation de couleur est necessaire.
-    img_petit <- image_scale(img, "200x")
-    obtenir_couleur_bordure_longue(img_petit, epaisseur_echantillon)
+    img_petit <- image_scale(img, "200x>")
+    couleur <- obtenir_couleur_bordure_longue(img_petit, epaisseur_echantillon)
+
+    rm(img, img_petit)
+    couleur
   }
 
   rgb_vers_lab <- function(rgb) {
@@ -298,6 +334,12 @@ creer_pdf_cartes <- function(
 
     for (i in seq_len(n_images)) {
       couleurs[i, ] <- calculer_couleur_bordure_fichier(chemins[i], noms[i])
+
+      # La memoire des images magick est allouee cote C : R ne la voit pas et
+      # ne declenche donc pas de nettoyage de lui-meme. Sans gc() explicite,
+      # elle s'accumule d'une image a l'autre jusqu'a saturer le navigateur.
+      invisible(gc())
+
       progression(poids_analyse * i / n_images, paste0("Analyse : ", noms[i]))
     }
 
@@ -370,8 +412,11 @@ creer_pdf_cartes <- function(
         x_gauche_carte <- marge_x + col * largeur_carte_in
         y_haut_carte   <- page_hauteur_in - marge_y - row * hauteur_carte_in
 
-        # Lecture a la resolution native (aucune perte)
         img <- image_read(chemins[i])
+
+        # Plafond de resolution en tout premier : tout ce qui suit (bleed,
+        # masque des coins, as.raster, PDF) travaille alors sur moins de pixels.
+        img <- reduire_resolution(img, avec_bleed = doit_retirer_bleed(noms[i]))
 
         if (doit_retirer_bleed(noms[i])) {
           img <- retirer_bordure_bleed(img, bleed_in)
@@ -394,6 +439,13 @@ creer_pdf_cartes <- function(
         )
 
         rm(img, img_raster)
+
+        # Voir la note de la passe d'analyse : gc() explicite indispensable.
+        invisible(gc())
+
+        # Gros volumes : le fichier source n'est plus utile, on libere sa place
+        # dans la memoire du navigateur (les PDF en sortie prennent le relais).
+        if (liberer_sources) unlink(chemins[i])
 
         fait <- fait + 1
         progression(

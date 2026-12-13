@@ -21,14 +21,62 @@ options(shiny.maxRequestSize = 200 * 1024^2)
 
 source("cartes_core.R", local = TRUE)
 
-# Contournement du bogue Chromium 468227 : sous shinylive, l'attribut HTML
-# `download` que shiny::downloadButton() ajoute fait echouer (ou mal nommer)
-# le telechargement dans Chrome/Edge. On le retire. Sans effet sur Firefox.
-downloadButton <- function(...) {
-  tag <- shiny::downloadButton(...)
-  tag$attribs$download <- NULL
-  tag
-}
+# ---- Telechargement par morceaux ----------------------------------------
+# shiny::downloadHandler() relit le fichier ENTIER en memoire R avant de
+# l'envoyer, puis, sous shinylive, le fait transiter par le service worker du
+# navigateur. Sur des archives de plusieurs centaines de Mo, cela sature la
+# memoire et la session R s'effondre (d'ou des erreurs 404 sur tous les liens).
+#
+# A la place : R envoie l'archive par petits morceaux (messages personnalises
+# Shiny) et ce code JavaScript les reassemble en Blob puis declenche lui-meme
+# le telechargement. R ne garde jamais plus d'un morceau en memoire.
+js_telechargement <- "
+(function () {
+  var transferts = {};
+
+  function statut(texte) {
+    var el = document.getElementById('statut_dl');
+    if (el) { el.textContent = texte; }
+  }
+
+  Shiny.addCustomMessageHandler('dl_debut', function (m) {
+    transferts[m.id] = { nom: m.nom, n: m.n, parts: new Array(m.n), recus: 0 };
+    statut('Réception de ' + m.nom + ' : 0 / ' + m.n);
+  });
+
+  Shiny.addCustomMessageHandler('dl_bloc', function (m) {
+    var t = transferts[m.id];
+    if (!t) { return; }
+    var bin = atob(m.data);
+    var octets = new Uint8Array(bin.length);
+    for (var j = 0; j < bin.length; j++) { octets[j] = bin.charCodeAt(j); }
+    t.parts[m.i - 1] = octets;
+    t.recus += 1;
+    statut('Réception de ' + t.nom + ' : ' + t.recus + ' / ' + t.n);
+  });
+
+  Shiny.addCustomMessageHandler('dl_fin', function (m) {
+    var t = transferts[m.id];
+    if (!t) { return; }
+    if (t.recus !== t.n) {
+      statut('Erreur : transfert incomplet (' + t.recus + ' / ' + t.n + ' blocs reçus).');
+      delete transferts[m.id];
+      return;
+    }
+    var blob = new Blob(t.parts, { type: 'application/zip' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = t.nom;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 120000);
+    statut(t.nom + ' : téléchargement lancé.');
+    delete transferts[m.id];
+  });
+})();
+"
 
 # Infobulle affichee au survol de la souris : simple attribut HTML `title`
 # pose sur un conteneur (natif au navigateur, aucune dependance).
@@ -42,6 +90,8 @@ etiquette <- function(texte) {
 }
 
 ui <- fluidPage(
+  tags$head(tags$script(HTML(js_telechargement))),
+
   titlePanel("Planches de cartes MTG — grille 3×3, format Letter"),
 
   sidebarLayout(
@@ -63,6 +113,8 @@ ui <- fluidPage(
           "Les fichiers restent sur votre ordinateur."
         )
       ),
+
+      div(class = "help-block", style = "margin-top: -10px;", textOutput("resume_images")),
 
       infobulle(
         textInput(
@@ -153,6 +205,47 @@ ui <- fluidPage(
               value = 2.5, min = 0, step = 0.1
             ),
             "Rayon des coins arrondis, en millimètres. Standard d'une carte Magic : 2,5 mm."
+          ),
+
+          h5("Gros volumes (mémoire)"),
+          infobulle(
+            numericInput(
+              "dpi_max",
+              etiquette("Résolution maximale (dpi, 0 = conserver l'originale)"),
+              value = 600, min = 0, step = 50
+            ),
+            paste(
+              "Réduit les images dont la résolution dépasse ce plafond, sans jamais agrandir.",
+              "C'est le réglage le plus efficace sur la mémoire : à 600 dpi une carte de 2,5 po",
+              "fait environ 1500 × 2100 px, une résolution déjà supérieure à ce que la plupart",
+              "des imprimantes restituent. Réduisez à 300-400 pour de très gros lots,",
+              "ou mettez 0 pour garder la résolution d'origine."
+            )
+          ),
+          infobulle(
+            numericInput(
+              "taille_archive_mo",
+              etiquette("Taille maximale par archive ZIP (Mo)"),
+              value = 150, min = 20, step = 50
+            ),
+            paste(
+              "Si le résultat dépasse cette taille, il est découpé en plusieurs archives",
+              "(partie1, partie2…) à télécharger séparément. Des archives plus petites sont",
+              "plus fiables à télécharger dans le navigateur. Une page de 9 cartes pèse",
+              "environ 55 Mo à 600 dpi : une page ne peut pas être coupée en deux."
+            )
+          ),
+          infobulle(
+            checkboxInput(
+              "liberer_sources",
+              etiquette("Libérer les images sources après traitement"),
+              value = FALSE
+            ),
+            paste(
+              "Supprime chaque image de la mémoire du navigateur une fois traitée, ce qui libère",
+              "de la place pour les PDF. À activer pour de très gros volumes. Attention : il faudra",
+              "resélectionner les images pour relancer un traitement."
+            )
           ),
 
           h5("Ordre des cartes"),
@@ -293,6 +386,7 @@ ui <- fluidPage(
       ),
 
       uiOutput("zone_telechargement"),
+      div(id = "statut_dl", class = "help-block"),
       uiOutput("bloc_journal"),
       uiOutput("bloc_ordre")
     )
@@ -301,10 +395,27 @@ ui <- fluidPage(
 
 server <- function(input, output, session) {
 
-  rv <- reactiveValues(zip = NULL, journal = NULL, ordre = NULL)
+  # Nombre maximal d'archives (un gestionnaire de telechargement par archive
+  # doit etre declare a l'avance ; 60 archives de 300 Mo = 18 Go, largement
+  # au-dela de ce que le navigateur peut traiter).
+  MAX_ARCHIVES <- 60
+
+  rv <- reactiveValues(zips = NULL, journal = NULL, ordre = NULL)
+
+  # Resume de la selection : utile pour estimer le volume avant de lancer.
+  output$resume_images <- renderText({
+    req(input$images)
+    sprintf(
+      "%d fichier(s) sélectionné(s), %.0f Mo au total.",
+      nrow(input$images), sum(input$images$size) / 1024^2
+    )
+  })
 
   observeEvent(input$generer, {
-    rv$zip <- NULL
+
+    # Libere la memoire des archives d'une generation precedente.
+    if (!is.null(rv$zips)) unlink(rv$zips)
+    rv$zips <- NULL
     rv$ordre <- NULL
     rv$journal <- NULL
 
@@ -313,13 +424,27 @@ server <- function(input, output, session) {
       return()
     }
 
+    # Si "libérer les sources" etait actif, les fichiers ont ete supprimes.
+    if (!all(file.exists(input$images$datapath))) {
+      showNotification(
+        paste(
+          "Les images sources ont été libérées après le dernier traitement :",
+          "sélectionnez-les à nouveau pour relancer."
+        ),
+        type = "warning", duration = 10
+      )
+      return()
+    }
+
     # ---- Validation des paramètres numériques ----
     dims <- c(
       input$largeur_carte_in, input$hauteur_carte_in, input$colonnes,
-      input$lignes, input$page_largeur_in, input$page_hauteur_in
+      input$lignes, input$page_largeur_in, input$page_hauteur_in,
+      input$taille_archive_mo
     )
     autres <- c(
-      input$bleed_in, input$rayon_coin_mm, input$epaisseur_echantillon, input$nb_departs
+      input$bleed_in, input$rayon_coin_mm, input$epaisseur_echantillon,
+      input$nb_departs, input$dpi_max
     )
     if (anyNA(dims) || any(dims <= 0) || anyNA(autres) || any(autres < 0)) {
       showNotification(
@@ -360,6 +485,8 @@ server <- function(input, output, session) {
           optimiser_bordures      = isTRUE(input$optimiser_bordures),
           epaisseur_echantillon   = input$epaisseur_echantillon / 100,
           nb_departs_optimisation = as.integer(input$nb_departs),
+          dpi_max                 = input$dpi_max,
+          liberer_sources         = isTRUE(input$liberer_sources),
           progression = function(fraction, detail = "") {
             setProgress(value = min(1, fraction), detail = detail)
           },
@@ -375,34 +502,133 @@ server <- function(input, output, session) {
       }
     )
 
+    if (is.null(resultat)) {
+      unlink(parent, recursive = TRUE)  # ne pas garder des PDF partiels en memoire
+      rv$journal <- paste(journal, collapse = "\n")
+      return()
+    }
+
+    # ---- Archives ZIP, decoupees par taille ----
+    # Une archive unique de plusieurs Go devrait tenir en entier en memoire
+    # (PDF + ZIP + copie pour le telechargement). En decoupant, on borne le
+    # pic, et chaque PDF est supprime des qu'il est archive.
+    pdfs    <- resultat$fichiers_pdf
+    tailles <- file.size(pdfs)
+    limite  <- input$taille_archive_mo * 1024^2
+
+    groupe <- integer(length(pdfs))
+    g <- 1L
+    cumul <- 0
+    for (k in seq_along(pdfs)) {
+      if (cumul > 0 && cumul + tailles[k] > limite) {
+        g <- g + 1L
+        cumul <- 0
+      }
+      groupe[k] <- g
+      cumul <- cumul + tailles[k]
+    }
+    n_archives <- max(groupe)
+
+    if (n_archives > MAX_ARCHIVES) {
+      journal <- c(journal, paste0(
+        "ERREUR : ", n_archives, " archives nécessaires (maximum ", MAX_ARCHIVES,
+        "). Augmentez la taille maximale par archive ou réduisez la résolution."
+      ))
+      showNotification("Trop d'archives : augmentez la taille maximale par archive.", type = "error")
+      unlink(parent, recursive = TRUE)
+      rv$journal <- paste(journal, collapse = "\n")
+      return()
+    }
+
+    zips <- character(n_archives)
+    for (g in seq_len(n_archives)) {
+      pdfs_g <- pdfs[groupe == g]
+
+      nom_zip <- if (n_archives == 1) {
+        paste0(nom_dossier, ".zip")
+      } else {
+        sprintf("%s_partie%d.zip", nom_dossier, g)
+      }
+      fichier_zip <- file.path(tempdir(), nom_zip)
+      if (file.exists(fichier_zip)) file.remove(fichier_zip)
+
+      # Les PDF contiennent deja des images compressees : un niveau de
+      # compression eleve ne gagnerait presque rien et coute du temps.
+      zip::zipr(
+        zipfile = fichier_zip,
+        files = file.path(nom_dossier, basename(pdfs_g)),
+        root = parent,
+        compression_level = 1
+      )
+
+      unlink(pdfs_g)          # le PDF est archive : on libere sa place
+      zips[g] <- fichier_zip
+      invisible(gc())
+    }
+    unlink(parent, recursive = TRUE)
+
+    journal <- c(journal, paste0(
+      n_archives, " archive(s) ZIP prête(s) (",
+      sprintf("%.0f", sum(file.size(zips)) / 1024^2), " Mo au total)."
+    ))
+
     rv$journal <- paste(journal, collapse = "\n")
-    if (is.null(resultat)) return()
+    rv$zips    <- zips
+    rv$ordre   <- resultat$ordre
+  })
 
-    # ---- Archive ZIP : <nom_dossier>/page_1.pdf, page_2.pdf, ... ----
-    fichier_zip <- file.path(tempdir(), paste0(nom_dossier, ".zip"))
-    if (file.exists(fichier_zip)) file.remove(fichier_zip)
+  # Envoie un fichier au navigateur par morceaux de 1,5 Mo (voir le script
+  # js_telechargement en haut de ce fichier). Seul un morceau est lu en
+  # memoire a la fois, contrairement a downloadHandler().
+  envoyer_fichier <- function(chemin, nom, id, avance = function(n) NULL) {
+    taille_bloc <- 3 * 512 * 1024   # 1,5 Mo (multiple de 3 : base64 propre)
+    n <- ceiling(file.size(chemin) / taille_bloc)
 
-    zip::zipr(zipfile = fichier_zip, files = nom_dossier, root = parent)
+    session$sendCustomMessage("dl_debut", list(id = id, nom = nom, n = n))
 
-    rv$zip   <- fichier_zip
-    rv$ordre <- resultat$ordre
+    con <- file(chemin, open = "rb")
+    on.exit(close(con), add = TRUE)
+
+    for (i in seq_len(n)) {
+      brut <- readBin(con, what = "raw", n = taille_bloc)
+      session$sendCustomMessage(
+        "dl_bloc",
+        list(id = id, i = i, data = jsonlite::base64_enc(brut))
+      )
+      avance(n)
+    }
+
+    session$sendCustomMessage("dl_fin", list(id = id))
+    invisible(n)
+  }
+
+  # Un bouton par archive : le clic declenche l'envoi par morceaux.
+  lapply(seq_len(MAX_ARCHIVES), function(k) {
+    observeEvent(input[[paste0("telecharger_", k)]], {
+      req(rv$zips, k <= length(rv$zips))
+      chemin <- rv$zips[k]
+      nom    <- basename(chemin)
+
+      withProgress(message = paste0("Envoi de ", nom, " au navigateur…"), value = 0, {
+        envoyer_fichier(chemin, nom, k, avance = function(n) incProgress(1 / n))
+      })
+    })
   })
 
   output$zone_telechargement <- renderUI({
-    req(rv$zip)
-    tagList(
-      downloadButton("telecharger", paste0("Télécharger ", basename(rv$zip)), class = "btn-success"),
-      br(), br()
-    )
+    req(rv$zips)
+    boutons <- lapply(seq_along(rv$zips), function(k) {
+      tags$div(
+        style = "margin-bottom: 6px;",
+        actionButton(
+          paste0("telecharger_", k),
+          paste0("Télécharger ", basename(rv$zips[k])),
+          class = "btn-success"
+        )
+      )
+    })
+    tagList(boutons, br())
   })
-
-  output$telecharger <- downloadHandler(
-    filename = function() basename(rv$zip),
-    content  = function(file) {
-      file.copy(rv$zip, file, overwrite = TRUE)
-    },
-    contentType = "application/zip"
-  )
 
   output$bloc_journal <- renderUI({
     req(rv$journal)
