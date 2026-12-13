@@ -40,7 +40,10 @@ js_telechargement <- "
   }
 
   Shiny.addCustomMessageHandler('dl_debut', function (m) {
-    transferts[m.id] = { nom: m.nom, n: m.n, parts: new Array(m.n), recus: 0 };
+    transferts[m.id] = {
+      nom: m.nom, n: m.n, parts: new Array(m.n), recus: 0,
+      mime: m.mime || 'application/octet-stream'
+    };
     statut('Réception de ' + m.nom + ' : 0 / ' + m.n);
   });
 
@@ -63,7 +66,7 @@ js_telechargement <- "
       delete transferts[m.id];
       return;
     }
-    var blob = new Blob(t.parts, { type: 'application/zip' });
+    var blob = new Blob(t.parts, { type: t.mime });
     var url = URL.createObjectURL(blob);
     var a = document.createElement('a');
     a.href = url;
@@ -71,9 +74,18 @@ js_telechargement <- "
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    setTimeout(function () { URL.revokeObjectURL(url); }, 120000);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
     statut(t.nom + ' : téléchargement lancé.');
+    var id = m.id;
     delete transferts[m.id];
+
+    // Accuse de reception : R envoie alors le fichier suivant de la file
+    // d'attente (mode PDF individuels). Le delai espace les telechargements,
+    // ce qui reduit le risque de blocage par le navigateur, et evite
+    // d'accumuler tous les fichiers en memoire cote navigateur.
+    setTimeout(function () {
+      Shiny.setInputValue('dl_ack', { id: id, nonce: Math.random() }, { priority: 'event' });
+    }, 700);
   });
 })();
 "
@@ -119,12 +131,13 @@ ui <- fluidPage(
       infobulle(
         textInput(
           "nom_sortie",
-          etiquette("Nom du dossier de sortie (livré dans une archive ZIP)"),
+          etiquette("Nom du dossier de sortie (archives ZIP)"),
           value = "cartes_mtg"
         ),
         paste(
-          "Nom du dossier qui contiendra les PDF (page_1.pdf, page_2.pdf…)",
-          "dans l'archive ZIP que vous téléchargerez."
+          "Utilisé seulement avec le format « Archives ZIP » (réglable dans les paramètres avancés) :",
+          "nom du dossier contenu dans l'archive, et du fichier ZIP. En mode « PDF par page »,",
+          "les fichiers téléchargés s'appellent page_1.pdf, page_2.pdf…"
         )
       ),
 
@@ -205,6 +218,24 @@ ui <- fluidPage(
               value = 2.5, min = 0, step = 0.1
             ),
             "Rayon des coins arrondis, en millimètres. Standard d'une carte Magic : 2,5 mm."
+          ),
+
+          h5("Livraison"),
+          infobulle(
+            radioButtons(
+              "mode_livraison",
+              etiquette("Format de téléchargement"),
+              choices = c(
+                "Un fichier PDF par page" = "pdf",
+                "Archives ZIP" = "zip"
+              ),
+              selected = "pdf"
+            ),
+            paste(
+              "PDF par page : un seul bouton télécharge chaque page comme un fichier PDF distinct.",
+              "Selon le navigateur, une autorisation « télécharger plusieurs fichiers » peut être",
+              "demandée : acceptez-la. Si des pages manquent, utilisez plutôt les archives ZIP."
+            )
           ),
 
           h5("Gros volumes (mémoire)"),
@@ -400,7 +431,14 @@ server <- function(input, output, session) {
   # au-dela de ce que le navigateur peut traiter).
   MAX_ARCHIVES <- 60
 
-  rv <- reactiveValues(zips = NULL, journal = NULL, ordre = NULL)
+  rv <- reactiveValues(
+    zips = NULL, pdfs = NULL, dossier_pdf = NULL,
+    journal = NULL, ordre = NULL
+  )
+
+  # File d'attente d'envoi des PDF individuels (un fichier a la fois).
+  file_envoi  <- reactiveVal(character(0))
+  total_envoi <- reactiveVal(0L)
 
   # Resume de la selection : utile pour estimer le volume avant de lancer.
   output$resume_images <- renderText({
@@ -413,9 +451,14 @@ server <- function(input, output, session) {
 
   observeEvent(input$generer, {
 
-    # Libere la memoire des archives d'une generation precedente.
+    # Libere la memoire des resultats d'une generation precedente
+    # (archives ZIP et/ou PDF individuels).
     if (!is.null(rv$zips)) unlink(rv$zips)
+    if (!is.null(rv$dossier_pdf)) unlink(rv$dossier_pdf, recursive = TRUE)
+    file_envoi(character(0))
     rv$zips <- NULL
+    rv$pdfs <- NULL
+    rv$dossier_pdf <- NULL
     rv$ordre <- NULL
     rv$journal <- NULL
 
@@ -508,6 +551,21 @@ server <- function(input, output, session) {
       return()
     }
 
+    # ---- Mode "PDF par page" : on garde les PDF tels quels, pas de ZIP ----
+    # (cela evite aussi la copie supplementaire qu'implique une archive.)
+    if (identical(input$mode_livraison, "pdf")) {
+      rv$pdfs        <- resultat$fichiers_pdf
+      rv$dossier_pdf <- parent   # supprime au prochain "Generer"
+      rv$ordre       <- resultat$ordre
+
+      journal <- c(journal, sprintf(
+        "%d PDF prêt(s) à télécharger (%.0f Mo au total).",
+        length(rv$pdfs), sum(file.size(rv$pdfs)) / 1024^2
+      ))
+      rv$journal <- paste(journal, collapse = "\n")
+      return()
+    }
+
     # ---- Archives ZIP, decoupees par taille ----
     # Une archive unique de plusieurs Go devrait tenir en entier en memoire
     # (PDF + ZIP + copie pour le telechargement). En decoupant, on borne le
@@ -580,11 +638,12 @@ server <- function(input, output, session) {
   # Envoie un fichier au navigateur par morceaux de 1,5 Mo (voir le script
   # js_telechargement en haut de ce fichier). Seul un morceau est lu en
   # memoire a la fois, contrairement a downloadHandler().
-  envoyer_fichier <- function(chemin, nom, id, avance = function(n) NULL) {
+  envoyer_fichier <- function(chemin, nom, id, mime = "application/zip",
+                              avance = function(n) NULL) {
     taille_bloc <- 3 * 512 * 1024   # 1,5 Mo (multiple de 3 : base64 propre)
     n <- ceiling(file.size(chemin) / taille_bloc)
 
-    session$sendCustomMessage("dl_debut", list(id = id, nom = nom, n = n))
+    session$sendCustomMessage("dl_debut", list(id = id, nom = nom, n = n, mime = mime))
 
     con <- file(chemin, open = "rb")
     on.exit(close(con), add = TRUE)
@@ -615,7 +674,66 @@ server <- function(input, output, session) {
     })
   })
 
+  # ---- Mode "PDF par page" : un seul bouton, envoi sequentiel ----
+  # Le bouton remplit une file d'attente et envoie le premier PDF. A chaque
+  # fichier recu et declenche, le navigateur renvoie un accuse de reception
+  # (input$dl_ack) qui provoque l'envoi du suivant. Un seul PDF transite donc
+  # a la fois, et les telechargements sont espaces.
+  envoyer_suivant <- function() {
+    restants <- file_envoi()
+    if (length(restants) == 0) return(invisible(FALSE))
+
+    chemin <- restants[1]
+    file_envoi(restants[-1])
+
+    total <- total_envoi()
+    rang  <- total - length(restants) + 1L
+    nom   <- basename(chemin)
+
+    withProgress(
+      message = sprintf("Envoi de %s (%d/%d)…", nom, rang, total),
+      value = 0,
+      {
+        envoyer_fichier(
+          chemin, nom, id = rang, mime = "application/pdf",
+          avance = function(n) incProgress(1 / n)
+        )
+      }
+    )
+    invisible(TRUE)
+  }
+
+  observeEvent(input$telecharger_pdf, {
+    req(rv$pdfs, all(file.exists(rv$pdfs)))
+    file_envoi(rv$pdfs)
+    total_envoi(length(rv$pdfs))
+    envoyer_suivant()
+  })
+
+  # Accuse de reception du navigateur : envoyer le fichier suivant s'il en reste.
+  # (Sans effet en mode ZIP : la file d'attente est alors vide.)
+  observeEvent(input$dl_ack, {
+    if (length(file_envoi()) > 0) envoyer_suivant()
+  })
+
   output$zone_telechargement <- renderUI({
+    if (!is.null(rv$pdfs)) {
+      return(tagList(
+        actionButton(
+          "telecharger_pdf",
+          sprintf("Télécharger les %d pages (PDF)", length(rv$pdfs)),
+          class = "btn-success"
+        ),
+        helpText(
+          "Chaque page est téléchargée comme un fichier PDF distinct. Si votre",
+          "navigateur demande l'autorisation de télécharger plusieurs fichiers,",
+          "acceptez. Si des pages manquent, choisissez « Archives ZIP » dans les",
+          "paramètres avancés."
+        ),
+        br()
+      ))
+    }
+
     req(rv$zips)
     boutons <- lapply(seq_along(rv$zips), function(k) {
       tags$div(
