@@ -17,6 +17,10 @@
 # http(s) ; ouvrir index.html directement (file://) ne fonctionne pas.
 # ============================================================
 
+library(this.path)
+
+here() %>% setwd()
+
 shinylive::export(appdir = "app", destdir = "site")
 
 # Apercu local (http://localhost:8008)
