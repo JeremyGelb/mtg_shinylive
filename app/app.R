@@ -104,7 +104,7 @@ etiquette <- function(texte) {
 ui <- fluidPage(
   tags$head(tags$script(HTML(js_telechargement))),
 
-  titlePanel("Planches de cartes MTG — grille 3×3, format Letter"),
+  titlePanel("Planches de cartes MTG — grille 3×3"),
 
   sidebarLayout(
     sidebarPanel(
@@ -156,6 +156,47 @@ ui <- fluidPage(
         "Exemple : ",
         tags$code("island_no_bleed.png"),
         " ne sera pas recadrée."
+      ),
+
+      infobulle(
+        selectInput(
+          "format_page",
+          etiquette("Format de la page"),
+          # Liste construite depuis le registre FORMATS_PAGE (cartes_core.R) :
+          # un format ajoute la-bas apparait ici automatiquement.
+          choices = c(
+            setNames(
+              names(FORMATS_PAGE),
+              vapply(FORMATS_PAGE, function(f) f$label, character(1))
+            ),
+            "Personnalisé (en pouces)" = "personnalise"
+          ),
+          selected = "letter"
+        ),
+        paste0(
+          "Format du papier d'impression, en portrait. Formats disponibles : ",
+          paste(vapply(FORMATS_PAGE, function(f) f$label, character(1)), collapse = " ; "),
+          ". Choisissez « Personnalisé » pour saisir vos propres dimensions."
+        )
+      ),
+      conditionalPanel(
+        condition = "input.format_page == 'personnalise'",
+        infobulle(
+          numericInput(
+            "page_largeur_in",
+            etiquette("Largeur de la page (po)"),
+            value = 8.5, min = 1, step = 0.1
+          ),
+          "Largeur de la page, en pouces (utilisée seulement avec le format personnalisé)."
+        ),
+        infobulle(
+          numericInput(
+            "page_hauteur_in",
+            etiquette("Hauteur de la page (po)"),
+            value = 11, min = 1, step = 0.1
+          ),
+          "Hauteur de la page, en pouces (utilisée seulement avec le format personnalisé)."
+        )
       ),
 
       infobulle(
@@ -343,22 +384,6 @@ ui <- fluidPage(
             "Nombre de rangées de cartes sur chaque page. Avec 3 colonnes et 3 lignes : 9 cartes par page."
           ),
           infobulle(
-            numericInput(
-              "page_largeur_in",
-              etiquette("Largeur de la page (po)"),
-              value = 8.5, min = 1, step = 0.1
-            ),
-            "Largeur de la page, en pouces. Format Letter : 8,5 po."
-          ),
-          infobulle(
-            numericInput(
-              "page_hauteur_in",
-              etiquette("Hauteur de la page (po)"),
-              value = 11, min = 1, step = 0.1
-            ),
-            "Hauteur de la page, en pouces. Format Letter : 11 po."
-          ),
-          infobulle(
             textInput(
               "couleur_traits",
               etiquette("Couleur des traits de découpe"),
@@ -389,7 +414,7 @@ ui <- fluidPage(
         h4(style = "margin-top: 0;", "À quoi sert cette application ?"),
         p(
           "Elle assemble des images de cartes en haute résolution en planches PDF prêtes à",
-          "imprimer (grille 3×3, format Letter, traits de découpe, coins arrondis), sans que",
+          "imprimer (grille 3×3, format de page au choix, traits de découpe, coins arrondis), sans que",
           "vous ayez à vous soucier des bleeding edges : la marge d'impression en trop est",
           "retirée automatiquement."
         ),
@@ -479,11 +504,15 @@ server <- function(input, output, session) {
       return()
     }
 
+    # ---- Dimensions de la page (format predefini ou personnalise) ----
+    page <- dimensions_page(
+      input$format_page, input$page_largeur_in, input$page_hauteur_in
+    )
+
     # ---- Validation des paramètres numériques ----
     dims <- c(
       input$largeur_carte_in, input$hauteur_carte_in, input$colonnes,
-      input$lignes, input$page_largeur_in, input$page_hauteur_in,
-      input$taille_archive_mo
+      input$lignes, page, input$taille_archive_mo
     )
     autres <- c(
       input$bleed_in, input$rayon_coin_mm, input$epaisseur_echantillon,
@@ -517,8 +546,8 @@ server <- function(input, output, session) {
           hauteur_carte_in        = input$hauteur_carte_in,
           colonnes                = as.integer(input$colonnes),
           lignes                  = as.integer(input$lignes),
-          page_largeur_in         = input$page_largeur_in,
-          page_hauteur_in         = input$page_hauteur_in,
+          page_largeur_in         = unname(page["largeur"]),
+          page_hauteur_in         = unname(page["hauteur"]),
           couleur_traits          = input$couleur_traits,
           retirer_bleed           = isTRUE(input$retirer_bleed),
           bleed_in                = input$bleed_in,

@@ -3,7 +3,8 @@
 # Logique de traitement des cartes MTG (sans interface Shiny).
 #
 # Pipeline par image : retrait du bleed -> coins arrondis -> placement
-# sur une grille 3x3 (Letter) avec traits de decoupe, un PDF par page.
+# sur une grille 3x3 (format de page au choix, voir FORMATS_PAGE) avec traits
+# de decoupe, un PDF par page.
 # Option : reordonner les cartes pour que les voisins gauche/droite
 # (tranche longue) aient des bordures de couleur similaire.
 #
@@ -18,6 +19,42 @@
 
 library(magick)
 library(grid)
+
+# ---- Formats de page --------------------------------------------------------
+# Pour AJOUTER un format : ajouter une ligne dans FORMATS_PAGE (sans oublier la
+# virgule apres l'entree precedente). Il apparait alors automatiquement dans la
+# liste deroulante de l'application, avec son libelle dans l'infobulle.
+#
+#   nouveau_format(libelle, largeur, hauteur, unite)   unite : "mm" ou "in"
+#
+# Les dimensions sont ensuite converties en pouces, unite utilisee par le moteur.
+# Orientation portrait : largeur < hauteur. La grille de cartes doit tenir dans
+# la page (le moteur le verifie et signale une erreur claire sinon).
+nouveau_format <- function(label, largeur, hauteur, unite = c("mm", "in")) {
+  unite <- match.arg(unite)
+  facteur <- if (unite == "mm") 1 / 25.4 else 1
+  list(label = label, largeur_in = largeur * facteur, hauteur_in = hauteur * facteur)
+}
+
+FORMATS_PAGE <- list(
+  letter = nouveau_format("Letter (8,5 × 11 po)", 8.5, 11, "in"),
+  a4     = nouveau_format("A4 (210 × 297 mm)", 210, 297, "mm")
+  # Exemples de formats a ajouter (decommenter, avec une virgule apres a4) :
+  # , legal   = nouveau_format("Legal (8,5 × 14 po)", 8.5, 14, "in")
+  # , tabloid = nouveau_format("Tabloid (11 × 17 po)", 11, 17, "in")
+  # , a3      = nouveau_format("A3 (297 × 420 mm)", 297, 420, "mm")
+)
+
+# Dimensions (en pouces) d'un format du registre ; pour tout identifiant
+# inconnu (ex. "personnalise"), renvoie les dimensions personnalisees fournies.
+dimensions_page <- function(format, largeur_perso = NA_real_, hauteur_perso = NA_real_) {
+  if (!is.null(format) && format %in% names(FORMATS_PAGE)) {
+    f <- FORMATS_PAGE[[format]]
+    c(largeur = f$largeur_in, hauteur = f$hauteur_in)
+  } else {
+    c(largeur = largeur_perso, hauteur = hauteur_perso)
+  }
+}
 
 creer_pdf_cartes <- function(
     chemins,
