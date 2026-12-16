@@ -56,6 +56,29 @@ dimensions_page <- function(format, largeur_perso = NA_real_, hauteur_perso = NA
   }
 }
 
+# ---- Resolutions d'export ---------------------------------------------------
+# Plafond de resolution (dpi) applique aux images avant integration au PDF.
+# Pour AJOUTER une option : ajouter une ligne ci-dessous (cle = texte entre
+# guillemets, dpi = plafond ; dpi = 0 signifie "aucune reduction"). Elle apparait
+# automatiquement dans la liste deroulante de l'application.
+# Une image deja moins definie que le plafond n'est jamais agrandie.
+# Les poids indiques sont des estimations tirees d'images de 2980 x 4160 px.
+RESOLUTIONS_EXPORT <- list(
+  "300"    = list(label = "300 dpi (léger, pour de très gros lots)", dpi = 300),
+  "600"    = list(label = "600 dpi (recommandé)",                    dpi = 600),
+  "900"    = list(label = "900 dpi (très haute qualité, plus lourd)", dpi = 900),
+  original = list(label = "Résolution d'origine (aucune réduction)", dpi = 0)
+)
+
+RESOLUTION_PAR_DEFAUT <- "600"
+
+# dpi correspondant a une cle du registre ; retombe sur la valeur par defaut
+# si la cle est inconnue ou absente.
+dpi_export <- function(cle) {
+  if (is.null(cle) || !(cle %in% names(RESOLUTIONS_EXPORT))) cle <- RESOLUTION_PAR_DEFAUT
+  RESOLUTIONS_EXPORT[[cle]]$dpi
+}
+
 creer_pdf_cartes <- function(
     chemins,
     noms                    = basename(chemins),

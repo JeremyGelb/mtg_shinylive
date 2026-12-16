@@ -200,6 +200,29 @@ ui <- fluidPage(
       ),
 
       infobulle(
+        selectInput(
+          "resolution_export",
+          etiquette("Résolution d'export des images"),
+          # Liste construite depuis le registre RESOLUTIONS_EXPORT (cartes_core.R) :
+          # une option ajoutee la-bas apparait ici automatiquement.
+          choices = setNames(
+            names(RESOLUTIONS_EXPORT),
+            vapply(RESOLUTIONS_EXPORT, function(r) r$label, character(1))
+          ),
+          selected = RESOLUTION_PAR_DEFAUT
+        ),
+        paste(
+          "Plafond de résolution des images dans les PDF. Les images plus définies sont réduites",
+          "à ce plafond ; une image déjà moins définie n'est jamais agrandie. Plus la résolution",
+          "est élevée, plus les PDF sont lourds et plus le traitement consomme de mémoire :",
+          "à titre indicatif, une carte pèse environ 6 Mo dans le PDF à 600 dpi, environ 14 Mo",
+          "à 900 dpi (d'après des images de 2980 × 4160 px). À 600 dpi, une carte de 2,5 po fait",
+          "environ 1500 × 2100 px, déjà au-delà de ce que la plupart des imprimantes restituent.",
+          "Pour de gros lots, préférez 600 dpi ou moins."
+        )
+      ),
+
+      infobulle(
         actionButton("generer", "Générer les PDF", class = "btn-primary"),
         "Lance le traitement des images et la création des planches PDF."
       ),
@@ -280,20 +303,6 @@ ui <- fluidPage(
           ),
 
           h5("Gros volumes (mémoire)"),
-          infobulle(
-            numericInput(
-              "dpi_max",
-              etiquette("Résolution maximale (dpi, 0 = conserver l'originale)"),
-              value = 600, min = 0, step = 50
-            ),
-            paste(
-              "Réduit les images dont la résolution dépasse ce plafond, sans jamais agrandir.",
-              "C'est le réglage le plus efficace sur la mémoire : à 600 dpi une carte de 2,5 po",
-              "fait environ 1500 × 2100 px, une résolution déjà supérieure à ce que la plupart",
-              "des imprimantes restituent. Réduisez à 300-400 pour de très gros lots,",
-              "ou mettez 0 pour garder la résolution d'origine."
-            )
-          ),
           infobulle(
             numericInput(
               "taille_archive_mo",
@@ -516,7 +525,7 @@ server <- function(input, output, session) {
     )
     autres <- c(
       input$bleed_in, input$rayon_coin_mm, input$epaisseur_echantillon,
-      input$nb_departs, input$dpi_max
+      input$nb_departs
     )
     if (anyNA(dims) || any(dims <= 0) || anyNA(autres) || any(autres < 0)) {
       showNotification(
@@ -557,7 +566,7 @@ server <- function(input, output, session) {
           optimiser_bordures      = isTRUE(input$optimiser_bordures),
           epaisseur_echantillon   = input$epaisseur_echantillon / 100,
           nb_departs_optimisation = as.integer(input$nb_departs),
-          dpi_max                 = input$dpi_max,
+          dpi_max                 = dpi_export(input$resolution_export),
           liberer_sources         = isTRUE(input$liberer_sources),
           progression = function(fraction, detail = "") {
             setProgress(value = min(1, fraction), detail = detail)
